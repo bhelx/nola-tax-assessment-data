@@ -1,11 +1,19 @@
 """
-Builds data/db/nola_tax.duckdb from the SQLite database (unpacking the .xz
-first if needed). Run from anywhere: `python scripts/build_duckdb.py`.
+Builds data/db/nola_tax.duckdb. Run from anywhere: `python scripts/build_duckdb.py`.
+
+The data is not kept in git. It is downloaded from a GitHub release, checked
+against RELEASE_SHA256 and unpacked to data/db/nola_tax.sqlite. To publish new
+data, upload the .xz to a new release and update RELEASE_TAG and RELEASE_SHA256.
+
+A nola_tax.sqlite you built yourself with the pipeline (with no downloaded .xz
+beside it) is used as it is.
 
 The first run downloads DuckDB's `sqlite` and `spatial` extensions.
 """
+import hashlib
 import lzma
 import shutil
+import urllib.request
 from pathlib import Path
 
 import duckdb
@@ -13,15 +21,44 @@ import duckdb
 DB_DIR = Path(__file__).resolve().parent.parent / "data" / "db"
 SRC = DB_DIR / "nola_tax.sqlite"
 DST = DB_DIR / "nola_tax.duckdb"
+ARCHIVE = DB_DIR / "nola_tax.sqlite.xz"
+
+RELEASE_TAG = "data-2026-12-26"
+RELEASE_SHA256 = "134f2324916ae8d8866e2a157e62d12a446d0e2e4caa90e3092ec2c6308e54a2"
+RELEASE_URL = (
+    "https://github.com/bhelx/nola-tax-assessment-data/releases/download/"
+    f"{RELEASE_TAG}/nola_tax.sqlite.xz"
+)
+
+
+def sha256(path: Path) -> str:
+    with open(path, "rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def fetch_data() -> None:
+    """Makes sure SRC exists and isn't left over from an older release."""
+    current = ARCHIVE.exists() and sha256(ARCHIVE) == RELEASE_SHA256
+    if SRC.exists() and (current or not ARCHIVE.exists()):
+        return
+    DB_DIR.mkdir(parents=True, exist_ok=True)
+    if not current:
+        print(f"downloading {RELEASE_URL} ...")
+        part = DB_DIR / "nola_tax.sqlite.xz.part"
+        urllib.request.urlretrieve(RELEASE_URL, part)
+        if sha256(part) != RELEASE_SHA256:
+            part.unlink()
+            raise SystemExit("downloaded file does not match RELEASE_SHA256")
+        part.replace(ARCHIVE)
+    print(f"unpacking {ARCHIVE.name} ...")
+    part = DB_DIR / "nola_tax.sqlite.part"
+    with lzma.open(ARCHIVE) as src, open(part, "wb") as dst:
+        shutil.copyfileobj(src, dst)
+    part.replace(SRC)
 
 
 def main() -> None:
-    if not SRC.exists():
-        print(f"unpacking {SRC.name}.xz ...")
-        part = SRC.with_suffix(".sqlite.part")
-        with lzma.open(f"{SRC}.xz") as src, open(part, "wb") as dst:
-            shutil.copyfileobj(src, dst)
-        part.replace(SRC)
+    fetch_data()
 
     tmp = DST.with_suffix(".duckdb.part")
     tmp.unlink(missing_ok=True)

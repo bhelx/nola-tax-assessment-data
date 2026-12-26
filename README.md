@@ -64,7 +64,7 @@ pip install -r requirements.txt
 python scripts/build_duckdb.py   # writes data/db/nola_tax.duckdb
 ```
 
-The script unpacks the data for you and copies it, geometries included, into a DuckDB file.
+The script downloads the data (about 50MB) and copies it, geometries included, into a DuckDB file.
 The first run downloads DuckDB's `sqlite` and `spatial` extensions. Then query it from
 Python, or with the [`duckdb` CLI](https://duckdb.org/docs/installation/):
 
@@ -72,9 +72,10 @@ Python, or with the [`duckdb` CLI](https://duckdb.org/docs/installation/):
 duckdb -readonly data/db/nola_tax.duckdb
 ```
 
-The source of truth is still SQLite, compressed at `data/db/nola_tax.sqlite.xz` (xz gets it
-under GitHub's 100MB file limit; gzip doesn't). If you'd rather use it directly, uncompress it with
-`xz -dk data/db/nola_tax.sqlite.xz` and use sqlite3.
+The source of truth is SQLite. It isn't kept in git: each version is published on the
+[releases page](https://github.com/bhelx/nola-tax-assessment-data/releases) as
+`nola_tax.sqlite.xz`. The script leaves an unpacked copy at `data/db/nola_tax.sqlite` if you'd
+rather use sqlite3.
 
 If you're not super familiar with SQL, i'd recommend just using a coding agent like claude or chatgpt and just ask it questions.
 It will write good sql for you. [AGENTS.md](AGENTS.md) tells agents how the data is laid out and what to watch out for.

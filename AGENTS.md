@@ -12,9 +12,9 @@ from data.nola.gov.
     python -c "import duckdb; duckdb.connect('data/db/nola_tax.duckdb', read_only=True).sql('SHOW TABLES').show()"
 
 DuckDB is far faster than SQLite for the aggregations this data is used for.
-Run `LOAD spatial` before using the `geom` columns. The SQLite file
-(`data/db/nola_tax.sqlite.xz`) remains the source of truth; rebuild the DuckDB
-file after it changes, and don't commit it.
+Run `LOAD spatial` before using the `geom` columns. The SQLite database is the
+source of truth. It is published as a GitHub release asset, which the script
+downloads. Never commit database files.
 
 ## Tables
 
@@ -51,4 +51,6 @@ file after it changes, and don't commit it.
   rules; don't hardcode them.
 - After any parser change, re-parse and check that the pipeline logs no
   reconciliation warnings: every roll prints a Grand Total to compare against.
-- Changing the data means re-compressing with `xz` (GitHub's limit is 100MB).
+- To publish new data: compress with `xz`, upload it to a new `data-YYYY-MM-DD`
+  release, and update `RELEASE_TAG` and `RELEASE_SHA256` in
+  `scripts/build_duckdb.py`.
