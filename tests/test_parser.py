@@ -80,6 +80,44 @@ def test_overflowing_totals_are_skipped():
     assert totals["homestead_exemption_amount"] == 17284450
 
 
+def test_blank_and_overflowing_land_values():
+    parser = RollParser(2025, "roll.pdf")
+    edges = LAYOUT_2021
+    blank = dict(AMOUNTS, land_value="")
+    wide = dict(AMOUNTS, land_value="*************", gross_assessment="133,696,650",
+                improvement_value="171,090")
+    lines = [chars(edges, **HEAD, parcel_id="1-A", **blank), chars(edges, **HEAD, parcel_id="1-B", **wide)]
+    records = [r for cs in lines for r in parser.feed(cs, edges, 1)] + list(parser.flush())
+    assert [r.parcel_id for r in records] == ["1-A", "1-B"]
+    assert [r.land_value for r in records] == [None, 133525560]
+
+
+def test_grand_total_with_a_column_left_off():
+    totals = parse_grand_total(
+        "Grand Total: 93,615,670 311,766,170 405,381,840 46,835,897.58 6,892,723.86 39,943,173.72"
+    )
+    assert "homestead_exemption_amount" not in totals
+    assert totals["total_tax"] == 46835897.58 and totals["net_tax"] == 39943173.72
+
+
+@pytest.mark.parametrize("info, name, address, legal", [
+    (["A B", "P O BOX 7242", "NEW ORLEANS LA 70115-", "0000 SQ 1"],
+     "A B", "P O BOX 7242 NEW ORLEANS LA 70115-0000", "SQ 1"),
+    (["X LLC", "#1 CLUBHOUSE DR", "NEW ORLEANS LA 70128", "SQ 2"],
+     "X LLC", "#1 CLUBHOUSE DR NEW ORLEANS LA 70128", "SQ 2"),
+    (["Y INC", "ONE CANAL PLACE", "NEW ORLEANS LA 70130", "SQ 3"],
+     "Y INC", "ONE CANAL PLACE NEW ORLEANS LA 70130", "SQ 3"),
+])
+def test_name_address_legal_split(info, name, address, legal):
+    parser = RollParser(2021, "roll.pdf")
+    edges = LAYOUT_2021
+    list(parser.feed(chars(edges, **HEAD, parcel_id="1-A", info=info[0], **AMOUNTS), edges, 1))
+    for line in info[1:]:
+        list(parser.feed(chars(edges, info=line), edges, 1))
+    (rec,) = parser.flush()
+    assert (rec.owner_name, rec.mailing_address, rec.legal_description) == (name, address, legal)
+
+
 def test_reloading_a_file_replaces_its_rows():
     parser = RollParser(2021, "roll.pdf")
     list(parser.feed(chars(LAYOUT_2021, **HEAD, parcel_id="1-A", **AMOUNTS), LAYOUT_2021, 1))
@@ -103,3 +141,19 @@ def test_redacted_owner_does_not_take_the_legal_description():
     assert rec.owner_name == "[REDACTED]"
     assert rec.mailing_address == ""
     assert rec.legal_description == "SQ 308 LOT 10"
+
+
+class FakePage:
+    """Just enough of a pdfplumber page: no table rules, no boxes."""
+
+    def __init__(self, chars):
+        self.chars, self.edges, self.rects, self.width = chars, [], [], 792
+
+
+def test_grand_total_alone_on_the_last_page():
+    line = chars(LAYOUT_2021, mun_dist="Grand Total: 1,230 5,200 6,430 6,430 1,047.32 963.92 83.40 0")
+    for c in line:
+        c["top"] = 90.7
+    parser = RollParser(2024, "roll.pdf")
+    assert list(parser.parse_page(FakePage(line), 2450)) == []
+    assert parser.grand_total["land_value"] == 1230

@@ -75,8 +75,7 @@ def init_schema(conn: sqlite3.Connection) -> None:
             total_tax REAL,
             homestead_tax_amount REAL,
             net_tax REAL,
-            fees INTEGER,
-            UNIQUE(tax_year, district_file, source_page, mun_dist, asst_dist, book, key_no, line_no)
+            fees INTEGER
         )
         """
     )
@@ -160,21 +159,21 @@ PROPERTY_COLUMNS = (
 
 def replace_properties(conn: sqlite3.Connection, tax_year: int, district_file: str, records) -> int:
     """Replaces everything previously loaded from one tax roll PDF, so that
-    re-running with an improved parser doesn't leave stale rows behind.
-    Returns the number of rows actually stored."""
+    re-running doesn't duplicate or keep stale rows. Tax bill numbers are not
+    unique in the source, so there is deliberately no uniqueness constraint.
+    Returns the number of rows stored."""
     rows = [tuple(getattr(r, c) for c in PROPERTY_COLUMNS) for r in records]
     with conn:
         conn.execute(
             "DELETE FROM properties WHERE tax_year = ? AND district_file = ?",
             (tax_year, district_file),
         )
-        before = conn.total_changes
         conn.executemany(
-            f"INSERT OR IGNORE INTO properties ({', '.join(PROPERTY_COLUMNS)}) "
+            f"INSERT INTO properties ({', '.join(PROPERTY_COLUMNS)}) "
             f"VALUES ({', '.join('?' * len(PROPERTY_COLUMNS))})",
             rows,
         )
-        return conn.total_changes - before
+    return len(rows)
 
 
 def upsert_parcel_geometry(conn: sqlite3.Connection, parcel_id: str, geopin: str, geojson: str) -> None:
