@@ -37,7 +37,7 @@ file after it changes, and don't commit it.
   and parcels separately.
 - `owner_name = '[REDACTED]'` means the city blacked the name out. Don't try to
   recover it from other years.
-- `fees` is empty (NULL) on many rows, including all of 2020.
+- `fees` is empty (NULL) on many rows, including all but one row of 2020.
 - The data covers 2020-2025. Earlier rolls are scanned images.
 - The data contains names and home addresses of private people. It is public
   record, but don't compile profiles of individuals.
