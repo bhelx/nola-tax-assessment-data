@@ -52,8 +52,6 @@ def load_tax_rolls(conn, raw_dir: Path, years: set[str] | None, jobs: int) -> No
             records, grand_total = result
             n = db.replace_properties(conn, int(path.parent.name), path.name, records)
             log.info("%s -> %d records", prefix, n)
-            if n != len(records):
-                log.warning("%s: %d duplicate records ignored", prefix, len(records) - n)
             for problem in reconcile(records, grand_total):
                 log.warning("%s: %s", prefix, problem)
 

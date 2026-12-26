@@ -45,7 +45,7 @@ HEADER_BOTTOM = 178  # column headings end here; data rows start around y=185
 LINE_CLUSTER_TOL = 3.0
 WORD_GAP_THRESHOLD = 2.0  # x-gap between chars beyond which we insert a space
 
-ADDR_START_RE = re.compile(r"^(\d|PO\b|P\.?O\.?\s*BOX|C/O)", re.IGNORECASE)
+ADDR_START_RE = re.compile(r"^(\d|#\s*\d|P\.?\s*O\b\.?|C/O)", re.IGNORECASE)
 ZIP_RE = re.compile(r"\b\d{5}(-\d{4})?\b")
 REDACTED = "[REDACTED]"
 STATE_ZIP_RE = re.compile(r"\b[A-Z]{2} \d{5}(-\d{0,4})?")
@@ -173,6 +173,11 @@ class RollParser:
         values = {
             name: (_to_float if "tax" in name else _to_int)(cells[name]) for name in NUMERIC_COLUMNS
         }
+        # A value too wide for its column is printed as asterisks. Land and
+        # improvements can be recovered from the gross assessment.
+        for name, other in (("land_value", "improvement_value"), ("improvement_value", "land_value")):
+            if "*" in cells[name] and None not in (values["gross_assessment"], values[other]):
+                values[name] = values["gross_assessment"] - values[other]
         yield TaxRollRecord(
             tax_year=self.tax_year,
             district_file=self.district_file,
@@ -200,9 +205,10 @@ class RollParser:
             return
 
         cells = split_columns(chars_sorted_by_x0, edges)
-        # Only the first line of a record has a key number and amounts.
-        # Continuation lines can repeat the district and book numbers.
-        if cells["key_no"] and NUM_RE.search(cells["land_value"]):
+        # Only the first line of a record has a key number and amounts. Any one
+        # amount may be blank, and continuation lines can repeat the district
+        # and book numbers.
+        if cells["key_no"] and any(NUM_RE.search(cells[c]) for c in NUMERIC_COLUMNS[:-1]):
             yield from self.flush()
             self._cur = {
                 "cells": cells,
@@ -234,6 +240,13 @@ class RollParser:
             if ADDR_START_RE.match(line):
                 self._stage = "address"
                 cur["address_parts"].append(line)
+                if STATE_ZIP_RE.search(line):
+                    self._stage = "legal"
+            elif STATE_ZIP_RE.search(line) and len(cur["name_parts"]) > 1:
+                # An address whose street line doesn't look like one (e.g.
+                # "ONE CANAL PLACE"): that line was taken for part of the name.
+                cur["address_parts"] += [cur["name_parts"].pop(), line]
+                self._stage = "legal"
             else:
                 cur["name_parts"].append(line)
         elif self._stage == "address":
@@ -241,7 +254,15 @@ class RollParser:
             if ZIP_RE.search(line):
                 self._stage = "legal"
         else:
-            cur["legal_parts"].append(line)
+            # "70115-" at the end of one line, "0000" on the next.
+            plus4 = re.match(r"(\d{4})(?!\S)\s*(.*)", line)
+            if not cur["legal_parts"] and plus4 and cur["address_parts"][-1:] and re.search(
+                r"\d{5}-$", cur["address_parts"][-1]
+            ):
+                cur["address_parts"][-1] += plus4[1]
+                line = plus4[2]
+            if line:
+                cur["legal_parts"].append(line)
 
     def redaction(self) -> None:
         """Notes a blacked-out line in the name/address/legal column."""
@@ -253,12 +274,19 @@ class RollParser:
         self._stage = "redacted"
 
     def parse_page(self, page, page_no: int) -> Iterator[TaxRollRecord]:
-        chars = [c for c in page.chars if c["top"] >= HEADER_BOTTOM and c["text"].strip()]
-        if not chars:
+        lines = []
+        for top, cs in _group_lines([c for c in page.chars if c["text"].strip()]):
+            text = _zone_text(cs, float("-inf"), float("inf"))
+            # The Grand Total can sit alone on the last page, above where data
+            # rows normally start.
+            if top >= HEADER_BOTTOM or TOTALS_RE.match(text):
+                lines.append((top, cs, bool(TOTALS_RE.match(text))))
+        if not lines:
             return
-        edges = column_edges(page)
+        # A page holding only totals has no table rules to read.
+        edges = [] if all(is_total for *_, is_total in lines) else column_edges(page)
         info = COLUMNS.index("info")
-        boxes = [
+        boxes = [] if not edges else [
             r for r in page.rects
             if r["fill"] and r["non_stroking_color"] in (0, (0,), (0, 0, 0))
             and r["width"] > 10 and 5 < r["height"] < 20 and r["top"] >= HEADER_BOTTOM
@@ -266,7 +294,7 @@ class RollParser:
         ]
         # A box shares its baseline with the record's first line when the name is
         # blacked out, so order it just after any text at the same height.
-        events = _group_lines(chars) + [(r["top"] + 2, None) for r in boxes]
+        events = [(top, cs) for top, cs, _ in lines] + [(r["top"] + 2, None) for r in boxes]
         for _top, cs in sorted(events, key=lambda e: e[0]):
             if cs is None:
                 self.redaction()
@@ -276,12 +304,21 @@ class RollParser:
 
 def parse_grand_total(text: str) -> dict[str, float | None]:
     """Parses the closing "Grand Total:" line. A total too wide for its column
-    is printed as asterisks, and is returned as None."""
-    tokens = text.split(":", 1)[1].split()
-    totals: dict[str, float | None] = {}
-    for name, token in zip(NUMERIC_COLUMNS[:-1], tokens):
-        totals[name] = None if "*" in token else _to_float(token)
-    return totals
+    is printed as asterisks, and is returned as None.
+
+    Some rolls leave a column off this line entirely. Then amounts are told
+    apart by format: assessments are whole numbers, taxes have cents."""
+    tokens = [t for t in text.split(":", 1)[1].split() if "*" in t or NUM_RE.fullmatch(t)]
+    if tokens and tokens[-1] == "0":  # the FEES total
+        tokens.pop()
+    columns = NUMERIC_COLUMNS[:-1]
+    if len(tokens) < len(columns) and not any("*" in t for t in tokens):
+        whole = [t for t in tokens if "." not in t]
+        cents = [t for t in tokens if "." in t]
+        pairs = [*zip(columns[:4], whole), *zip(columns[4:], cents)]
+    else:
+        pairs = zip(columns, tokens)
+    return {name: None if "*" in token else _to_float(token) for name, token in pairs}
 
 
 def has_extractable_text(path: Path, sample_pages: int = 6, min_chars: int = 200) -> bool:
