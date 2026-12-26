@@ -21,7 +21,7 @@ from pathlib import Path
 from ingest import db, open_data
 from ingest.download_tax_rolls import download_all
 from ingest.parse_tax_roll import RollParser, has_extractable_text, parse_pdf
-from ingest.verify import reconcile
+from ingest.verify import drop_second_copy, reconcile
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger(__name__)
@@ -50,10 +50,13 @@ def load_tax_rolls(conn, raw_dir: Path, years: set[str] | None, jobs: int) -> No
                 log.warning("%s has no extractable text (scanned image) - skipping", prefix)
                 continue
             records, grand_total = result
-            n = db.replace_properties(conn, int(path.parent.name), path.name, records)
-            log.info("%s -> %d records", prefix, n)
             for problem in reconcile(records, grand_total):
                 log.warning("%s: %s", prefix, problem)
+            kept = drop_second_copy(path.name, records)
+            if len(kept) != len(records):
+                log.info("%s: roll is published doubled, dropped %d copies", prefix, len(records) - len(kept))
+            n = db.replace_properties(conn, int(path.parent.name), path.name, kept)
+            log.info("%s -> %d records", prefix, n)
 
 
 def load_parcels(conn) -> None:

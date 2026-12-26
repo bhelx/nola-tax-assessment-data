@@ -3,7 +3,7 @@ import pytest
 
 from ingest import db
 from ingest.parse_tax_roll import COLUMNS, RollParser, parse_grand_total
-from ingest.verify import reconcile
+from ingest.verify import drop_second_copy, reconcile
 
 # Real column rules from each published layout.
 LAYOUT_2020 = [22, 38, 54, 68, 87, 103, 174, 293, 338, 416, 482, 539, 615, 683, 737, 789]
@@ -157,3 +157,16 @@ def test_grand_total_alone_on_the_last_page():
     parser = RollParser(2024, "roll.pdf")
     assert list(parser.parse_page(FakePage(line), 2450)) == []
     assert parser.grand_total["land_value"] == 1230
+
+
+def test_only_known_doubled_rolls_are_deduplicated():
+    parser = RollParser(2020, "roll.pdf")
+    edges = LAYOUT_2020
+    records = []
+    for parcel in ["1-A", "1-B", "1-A", "1-B"]:
+        records += parser.feed(chars(edges, **HEAD, parcel_id=parcel, **AMOUNTS), edges, 1)
+    records += parser.flush()
+
+    kept = drop_second_copy("2020-TAXROLL-39WDIST-394.pdf", records)
+    assert [r.parcel_id for r in kept] == ["1-A", "1-B"]
+    assert drop_second_copy("2021-TAXROLL-39WDIST-394.pdf", records) == records
