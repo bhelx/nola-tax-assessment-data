@@ -25,6 +25,12 @@ downloads. Never commit database files.
 | `neighborhoods` | neighborhood | `name`, `geom` |
 | `zoning_districts` | zoning polygon | `zone_class`, `zone_desc`, `geom` |
 
+| `str_permits` | short-term rental permit application | `current_status`, `license_type`, `is_active`, `parcel_id`, `match_method` |
+| `str_parcels` | parcel with any application | `has_active_str`, `active_permits`, `ever_issued` |
+
+The `str_*` tables are a snapshot of data.nola.gov dataset `en36-xvxg`
+(`fetched_on`). Refresh with `python -m ingest.str_permits`, then rebuild DuckDB.
+
 - Join `properties` to `parcels` on `parcel_id` (house number + street, e.g.
   `636-RACEST`). It is not a stable official identifier.
 - A tax bill number is `mun_dist`, `asst_dist`, `book`, `key_no`, `line_no`.
@@ -33,6 +39,12 @@ downloads. Never commit database files.
 ## Things that will mislead you
 
 - Inner joins to `parcels` silently drop unmatched bills. Report how many.
+- A permit is an application, not proof of a rental. Use `is_active = 1` for
+  current permits; expired, denied and pending ones are in the table too.
+  Unpermitted rentals aren't in it at all.
+- STR `parcel_id` is matched from the address, then the map point. Check
+  `match_method`; `location_only` is the weakest. A parcel can hold several
+  units, so a permit isn't necessarily for every bill on it.
 - Several bills can share one `parcel_id` (condos, split lots), so count bills
   and parcels separately.
 - `owner_name = '[REDACTED]'` means the city blacked the name out. Don't try to

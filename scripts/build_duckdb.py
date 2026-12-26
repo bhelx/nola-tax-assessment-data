@@ -78,6 +78,11 @@ def main() -> None:
             f"CREATE TABLE {table} AS SELECT t.* EXCLUDE ({skip}), g.geom "
             f"FROM src.{table} t LEFT JOIN ST_Read('{src}', layer='{table}') g USING ({key})"
         )
+    # Added by ingest.str_permits, so older releases don't have them.
+    present = {r[0] for r in con.execute("SELECT name FROM sqlite_scan(?, 'sqlite_master')", [str(SRC)]).fetchall()}
+    for table in ("str_permits", "str_parcels"):
+        if table in present:
+            con.execute(f"CREATE TABLE {table} AS SELECT * FROM src.{table}")
     con.close()
     tmp.replace(DST)
     print(f"wrote {DST}")

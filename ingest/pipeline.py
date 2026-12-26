@@ -18,7 +18,7 @@ import os
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
-from ingest import db, open_data
+from ingest import db, open_data, str_permits
 from ingest.download_tax_rolls import download_all
 from ingest.parse_tax_roll import RollParser, has_extractable_text, parse_pdf
 from ingest.verify import drop_second_copy, reconcile
@@ -98,6 +98,7 @@ def main():
     parser.add_argument("--skip-parcels", action="store_true")
     parser.add_argument("--skip-neighborhoods", action="store_true")
     parser.add_argument("--skip-zoning", action="store_true")
+    parser.add_argument("--skip-str", action="store_true", help="skip short-term rental permits")
     args = parser.parse_args()
 
     years = set(args.years) if args.years else None
@@ -118,6 +119,9 @@ def main():
         load_neighborhoods(conn)
     if not args.skip_zoning:
         load_zoning(conn)
+    if not args.skip_str:
+        conn.commit()
+        str_permits.run(args.db)
 
     conn.close()
     log.info("pipeline complete: %s", args.db)
