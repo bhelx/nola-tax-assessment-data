@@ -63,6 +63,7 @@ def init_schema(conn: sqlite3.Connection) -> None:
             asst_dist TEXT,
             book TEXT,
             key_no TEXT,
+            line_no TEXT,
             parcel_id TEXT NOT NULL,
             owner_name TEXT,
             mailing_address TEXT,
@@ -75,10 +76,16 @@ def init_schema(conn: sqlite3.Connection) -> None:
             homestead_tax_amount REAL,
             net_tax REAL,
             fees INTEGER,
-            UNIQUE(tax_year, district_file, source_page, book, key_no)
+            UNIQUE(tax_year, district_file, source_page, mun_dist, asst_dist, book, key_no, line_no)
         )
         """
     )
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(properties)")}
+    if "line_no" not in cols:
+        raise RuntimeError(
+            "this database has the old `properties` layout (mislabelled book/key_no). "
+            "Run `DROP TABLE properties` and re-parse all years."
+        )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_properties_parcel ON properties(parcel_id)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_properties_year ON properties(tax_year)")
 
@@ -142,33 +149,32 @@ def init_schema(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
-def insert_properties(conn: sqlite3.Connection, records) -> int:
-    rows = [
-        (
-            r.tax_year, r.district_file, r.source_page, r.mun_dist, r.asst_dist,
-            r.book, r.key_no, r.parcel_id, r.owner_name, r.mailing_address,
-            r.legal_description, r.land_value, r.improvement_value, r.gross_assessment,
-            r.homestead_exemption_amount, r.total_tax, r.homestead_tax_amount,
-            r.net_tax, r.fees,
+PROPERTY_COLUMNS = (
+    "tax_year", "district_file", "source_page", "mun_dist", "asst_dist",
+    "book", "key_no", "line_no", "parcel_id", "owner_name", "mailing_address",
+    "legal_description", "land_value", "improvement_value", "gross_assessment",
+    "homestead_exemption_amount", "total_tax", "homestead_tax_amount",
+    "net_tax", "fees",
+)
+
+
+def replace_properties(conn: sqlite3.Connection, tax_year: int, district_file: str, records) -> int:
+    """Replaces everything previously loaded from one tax roll PDF, so that
+    re-running with an improved parser doesn't leave stale rows behind.
+    Returns the number of rows actually stored."""
+    rows = [tuple(getattr(r, c) for c in PROPERTY_COLUMNS) for r in records]
+    with conn:
+        conn.execute(
+            "DELETE FROM properties WHERE tax_year = ? AND district_file = ?",
+            (tax_year, district_file),
         )
-        for r in records
-    ]
-    if not rows:
-        return 0
-    conn.executemany(
-        """
-        INSERT OR IGNORE INTO properties (
-            tax_year, district_file, source_page, mun_dist, asst_dist,
-            book, key_no, parcel_id, owner_name, mailing_address,
-            legal_description, land_value, improvement_value, gross_assessment,
-            homestead_exemption_amount, total_tax, homestead_tax_amount,
-            net_tax, fees
-        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-        """,
-        rows,
-    )
-    conn.commit()
-    return len(rows)
+        before = conn.total_changes
+        conn.executemany(
+            f"INSERT OR IGNORE INTO properties ({', '.join(PROPERTY_COLUMNS)}) "
+            f"VALUES ({', '.join('?' * len(PROPERTY_COLUMNS))})",
+            rows,
+        )
+        return conn.total_changes - before
 
 
 def upsert_parcel_geometry(conn: sqlite3.Connection, parcel_id: str, geopin: str, geojson: str) -> None:

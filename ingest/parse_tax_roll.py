@@ -2,25 +2,27 @@
 Parses Orleans Parish "Real Estate Assessment Roll" PDFs (as published at
 nola.gov/tax-rolls/) into structured property records.
 
-These are fixed-width, COBOL-report-style tables with no ruling lines and
-wrapped multi-line fields (owner name / mailing address / legal description
-all share one text column, distinguished only by content and order). We
-work at the *character* level (not pdfplumber's word tokens): the parcel-id
-continuation column and the name/address/legal column sit close enough
-together (as little as ~0.8pt gap) that pdfplumber's word-join heuristic
-sometimes merges text across the column boundary, e.g. "POYDRASST" +
-"COMMISSIONERS" becoming one glued word. Building each column's text
-independently from characters filtered by a fixed x-range avoids that.
+These are COBOL-report-style tables with wrapped multi-line fields (owner
+name / mailing address / legal description all share one text column,
+distinguished only by content and order). We work at the *character* level
+(not pdfplumber's word tokens) because the parcel-id column and the
+name/address/legal column sit close enough together that pdfplumber's
+word-join heuristic sometimes merges text across the boundary.
 
-Column x ranges were reverse-engineered from the 2025 1st District roll and
-validated against ~10,500 records with a well under 0.1% unparsed rate
-(large multi-tract institutional parcels, e.g. the convention center, are
-the known failure mode - they are skipped and logged, not fabricated).
+Column boundaries are read from each page's vertical ruling lines. They must
+not be hardcoded: the 2020 rolls use a different layout from 2021 onwards.
+
+A record often continues onto the next page, so parsing is stateful across a
+whole document (see RollParser). Some names and addresses are blacked out by the city. There is no text under
+those boxes; the affected owner_name is stored as "[REDACTED]".
+
+Every roll ends with a "Grand Total" line, which is used to check that nothing was lost or double counted.
 """
 from __future__ import annotations
 
 import logging
 import re
+from bisect import bisect_right
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator
@@ -29,25 +31,25 @@ import pdfplumber
 
 log = logging.getLogger(__name__)
 
-CODE_X = (20, 62)     # mun_dist / asst_dist / ward - informational only, unreliable as a row marker
-BOOK_X = (63, 84)
-KEY_X = (84, 99)
-PARCEL_X = (99, 158)  # parcel-id (first line + continuation lines)
-INFO_X = (158, 265)   # shared owner-name / mailing-address / legal-description column
-NUMERIC_X0 = 265       # continuation-line boundary; record-start rows use content-based splitting (see _split_name_and_nums)
-RECORD_ROW_RIGHT = 800
+# Text columns, left to right, as delimited by the table's vertical rules.
+COLUMNS = (
+    "mun_dist", "asst_dist", "book", "key_no", "line_no", "parcel_id", "info",
+    "land_value", "improvement_value", "gross_assessment", "homestead_exemption_amount",
+    "total_tax", "homestead_tax_amount", "net_tax", "fees",
+)
+NUMERIC_COLUMNS = COLUMNS[7:]
 
-NUM_TOKEN_RE = re.compile(r"^-?[\d,]+(\.\d{1,2})?$")
+NUM_RE = re.compile(r"-?\d[\d,]*(?:\.\d{1,2})?")
 
-HEADER_BOTTOM = 175
-FOOTER_TOP = 990
+HEADER_BOTTOM = 178  # column headings end here; data rows start around y=185
 LINE_CLUSTER_TOL = 3.0
 WORD_GAP_THRESHOLD = 2.0  # x-gap between chars beyond which we insert a space
 
-PARCEL_START_RE = re.compile(r"^\d+-")
 ADDR_START_RE = re.compile(r"^(\d|PO\b|P\.?O\.?\s*BOX|C/O)", re.IGNORECASE)
 ZIP_RE = re.compile(r"\b\d{5}(-\d{4})?\b")
-NUM_CLEAN_RE = re.compile(r"[^\d.\-]")
+REDACTED = "[REDACTED]"
+STATE_ZIP_RE = re.compile(r"\b[A-Z]{2} \d{5}(-\d{0,4})?")
+TOTALS_RE = re.compile(r"^\s*(Totals by|Grand Total)")
 
 
 @dataclass
@@ -59,6 +61,7 @@ class TaxRollRecord:
     asst_dist: str
     book: str
     key_no: str
+    line_no: str
     parcel_id: str
     owner_name: str
     mailing_address: str
@@ -107,164 +110,178 @@ def _zone_text(chars_sorted_by_x0, x_min: float, x_max: float, gap: float = WORD
     return "".join(out).strip()
 
 
-def _zone_tokens(chars_sorted_by_x0, x_min: float, x_max: float, gap: float = WORD_GAP_THRESHOLD) -> list[str]:
-    text = _zone_text(chars_sorted_by_x0, x_min, x_max, gap)
-    return text.split() if text else []
+def column_edges(page) -> list[float]:
+    """Returns the x positions of the table's vertical rules, left to right:
+    len(COLUMNS) + 1 boundaries."""
+    xs: list[float] = []
+    # Only rules that reach into the column headings count: redaction boxes in
+    # the body also have vertical edges.
+    for x in sorted(
+        e["x0"] for e in page.edges if e["orientation"] == "v" and e["top"] < HEADER_BOTTOM - 3
+    ):
+        if 5 < x < page.width - 1 and (not xs or x - xs[-1] > 2):
+            xs.append(x)
+    if len(xs) != len(COLUMNS) + 1:
+        raise ValueError(f"expected {len(COLUMNS) + 1} column rules, found {len(xs)}: {xs}")
+    return xs
 
 
-NUM_FIND_RE = re.compile(r"-?\d[\d,]*(?:\.\d{1,2})?")
+def split_columns(chars_sorted_by_x0, edges: list[float]) -> dict[str, str]:
+    """Splits one printed line into its column texts, assigning each glyph by
+    its horizontal midpoint."""
+    buckets: list[list] = [[] for _ in COLUMNS]
+    for c in chars_sorted_by_x0:
+        i = bisect_right(edges, (c["x0"] + c["x1"]) / 2) - 1
+        i = min(max(i, 0), len(COLUMNS) - 1)
+        buckets[i].append(c)
+    return {name: _zone_text(b, float("-inf"), float("inf")) for name, b in zip(COLUMNS, buckets)}
 
 
-def _split_trailing_numbers(line_text: str, want: int = 8) -> tuple[list[str], list[str]]:
-    """Splits a record-start row's text into (name_tokens, value_tokens).
-
-    Two wrinkles in the source data rule out simple whitespace tokenizing:
-      - owner names sometimes contain pure-digit tokens (e.g. "1542
-        CONSTANCE STREET INC" - LLCs are often named after their own
-        address), so a token can't be classified as name-vs-number in
-        isolation; only the *trailing run* of `want` numbers is reliably
-        numeric.
-      - a "Special District" annotation is occasionally printed with zero
-        gap right after the FEES value (e.g. "876.42Special Dis[trict]"),
-        so we extract numbers as regex matches within the text rather than
-        requiring a whole whitespace-delimited token to be purely numeric -
-        trailing garbage fused onto a number is simply ignored, and a
-        record with only 7 recoverable trailing numbers (FEES obscured by
-        the annotation) is still accepted with fees left blank.
-    """
-    matches = list(NUM_FIND_RE.finditer(line_text))
-    if len(matches) < want - 1:
-        return line_text.split(), [m.group() for m in matches]
-    take = matches[-want:]
-    # A digit-leading name (e.g. "638 RACE, LLC") can coincidentally bring
-    # the total match count up to exactly `want`, fooling a plain
-    # last-N slice into treating the name's leading number as a value
-    # field. Real value fields have nothing but whitespace between them;
-    # if letters appear between two "taken" matches, the leftmost one
-    # isn't a value at all - trim it back into the name.
-    while len(take) > 1 and re.search(r"[A-Za-z]", line_text[take[0].end() : take[1].start()]):
-        take = take[1:]
-    name_text = line_text[: take[0].start()]
-    return name_text.split(), [m.group() for m in take]
-
-
-def _is_record_start(cs) -> bool:
-    """A real record-start row has book + key_no + a dashed parcel-id token
-    together. The leading mun/asst/ward digits alone are NOT reliable -
-    they're occasionally repeated on continuation lines too."""
-    book = _zone_text(cs, *BOOK_X)
-    key_no = _zone_text(cs, *KEY_X)
-    parcel = _zone_text(cs, *PARCEL_X)
-    return bool(book) and book.isdigit() and bool(key_no) and key_no.isdigit() and bool(PARCEL_START_RE.match(parcel))
+def _number(s: str) -> str:
+    """First number in a cell. A "Special District" annotation is sometimes
+    printed in or against the FEES cell, so surrounding text is ignored."""
+    m = NUM_RE.search(s)
+    return m.group().replace(",", "") if m else ""
 
 
 def _to_int(s: str) -> int | None:
-    s = NUM_CLEAN_RE.sub("", s)
-    return int(float(s)) if s not in ("", "-") else None
+    n = _number(s)
+    return int(float(n)) if n else None
 
 
 def _to_float(s: str) -> float | None:
-    s = NUM_CLEAN_RE.sub("", s)
-    return float(s) if s not in ("", "-") else None
+    n = _number(s)
+    return float(n) if n else None
 
 
-def _finalize(raw: dict, tax_year: int, district_file: str, page_no: int) -> TaxRollRecord | None:
-    nums = raw["nums"]
-    if not raw["book"] or not raw["key_no"] or not raw["parcel_id"] or len(nums) not in (7, 8):
-        log.warning(
-            "unparsed record on %s p%d (book=%r key=%r parcel=%r nums=%d) - skipping",
-            district_file, page_no, raw["book"], raw["key_no"], raw["parcel_id"], len(nums),
+class RollParser:
+    """Accumulates records line by line. One instance per document, because a
+    record can start on one page and finish on the next."""
+
+    def __init__(self, tax_year: int, district_file: str):
+        self.tax_year = tax_year
+        self.district_file = district_file
+        self.grand_total: dict[str, float | None] | None = None
+        self._cur: dict | None = None
+        self._stage = "name"
+
+    def flush(self) -> Iterator[TaxRollRecord]:
+        raw, self._cur = self._cur, None
+        if raw is None:
+            return
+        cells = raw["cells"]
+        values = {
+            name: (_to_float if "tax" in name else _to_int)(cells[name]) for name in NUMERIC_COLUMNS
+        }
+        yield TaxRollRecord(
+            tax_year=self.tax_year,
+            district_file=self.district_file,
+            source_page=raw["page"],
+            mun_dist=cells["mun_dist"],
+            asst_dist=cells["asst_dist"],
+            book=cells["book"],
+            key_no=cells["key_no"],
+            line_no=cells["line_no"],
+            parcel_id=raw["parcel_id"],
+            owner_name=" ".join(raw["name_parts"]).strip(),
+            mailing_address=" ".join(raw["address_parts"]).strip(),
+            legal_description=" ".join(raw["legal_parts"]).strip(),
+            **values,
         )
-        return None
-    if len(nums) == 7:
-        # FEES obscured by a "Special District" annotation glued onto it - leave blank
-        nums = nums + [""]
-    codes = raw["codes"]
-    return TaxRollRecord(
-        tax_year=tax_year,
-        district_file=district_file,
-        source_page=page_no,
-        mun_dist=codes[0] if len(codes) > 0 else "",
-        asst_dist=codes[1] if len(codes) > 1 else "",
-        book=raw["book"],
-        key_no=raw["key_no"],
-        parcel_id=raw["parcel_id"],
-        owner_name=" ".join(raw["name_parts"]).strip(),
-        mailing_address=" ".join(raw["address_parts"]).strip(),
-        legal_description=" ".join(raw["legal_parts"]).strip(),
-        land_value=_to_int(nums[0]),
-        improvement_value=_to_int(nums[1]),
-        gross_assessment=_to_int(nums[2]),
-        homestead_exemption_amount=_to_int(nums[3]),
-        total_tax=_to_float(nums[4]),
-        homestead_tax_amount=_to_float(nums[5]),
-        net_tax=_to_float(nums[6]),
-        fees=_to_int(nums[7]),
-    )
 
+    def feed(self, chars_sorted_by_x0, edges: list[float], page_no: int) -> Iterator[TaxRollRecord]:
+        """Consumes one printed line, yielding the previous record when this
+        line ends it."""
+        text = _zone_text(chars_sorted_by_x0, float("-inf"), float("inf"))
+        if TOTALS_RE.match(text):
+            yield from self.flush()
+            if text.lstrip().startswith("Grand Total"):
+                self.grand_total = parse_grand_total(text)
+            return
 
-def parse_page(page, tax_year: int, district_file: str, page_no: int) -> list[TaxRollRecord]:
-    chars = [c for c in page.chars if HEADER_BOTTOM <= c["top"] <= FOOTER_TOP and c["text"].strip()]
-    lines = _group_lines(chars)
-
-    records: list[TaxRollRecord] = []
-    cur: dict | None = None
-    stage: str | None = None
-
-    def flush():
-        if cur is not None:
-            rec = _finalize(cur, tax_year, district_file, page_no)
-            if rec is not None:
-                records.append(rec)
-
-    for _top, cs in lines:
-        if _is_record_start(cs):
-            flush()
-            codes = _zone_text(cs, *CODE_X).split()
-            book = _zone_text(cs, *BOOK_X)
-            key_no = _zone_text(cs, *KEY_X)
-            parcel = _zone_text(cs, *PARCEL_X)
-            row_text = _zone_text(cs, INFO_X[0], RECORD_ROW_RIGHT)
-            name_toks, num_toks = _split_trailing_numbers(row_text)
-            cur = {
-                "codes": codes,
-                "book": book,
-                "key_no": key_no,
-                "parcel_id": parcel,
-                "name_parts": name_toks,
+        cells = split_columns(chars_sorted_by_x0, edges)
+        # Only the first line of a record has a key number and amounts.
+        # Continuation lines can repeat the district and book numbers.
+        if cells["key_no"] and NUM_RE.search(cells["land_value"]):
+            yield from self.flush()
+            self._cur = {
+                "cells": cells,
+                "page": page_no,
+                "parcel_id": cells["parcel_id"],
+                "name_parts": [cells["info"]] if cells["info"] else [],
                 "address_parts": [],
                 "legal_parts": [],
-                "nums": num_toks,
             }
-            stage = "name"
-            continue
+            self._stage = "name"
+            return
 
+        cur = self._cur
         if cur is None:
-            continue
+            return
+        cur["parcel_id"] += cells["parcel_id"]
 
-        pcont = _zone_text(cs, *PARCEL_X)
-        if pcont:
-            cur["parcel_id"] += pcont
-
-        line_text = _zone_text(cs, INFO_X[0], NUMERIC_X0)
-        if not line_text:
-            continue
-
-        if stage == "name":
-            if ADDR_START_RE.match(line_text):
-                stage = "address"
-                cur["address_parts"].append(line_text)
+        line = cells["info"]
+        if not line:
+            return
+        if self._stage == "redacted":
+            # Whatever is still visible is either the rest of the address or
+            # the legal description.
+            if ADDR_START_RE.match(line) or STATE_ZIP_RE.search(line):
+                self._stage = "address"
             else:
-                cur["name_parts"].append(line_text)
-        elif stage == "address":
-            cur["address_parts"].append(line_text)
-            if ZIP_RE.search(line_text):
-                stage = "legal"
+                self._stage = "legal"
+        if self._stage == "name":
+            if ADDR_START_RE.match(line):
+                self._stage = "address"
+                cur["address_parts"].append(line)
+            else:
+                cur["name_parts"].append(line)
+        elif self._stage == "address":
+            cur["address_parts"].append(line)
+            if ZIP_RE.search(line):
+                self._stage = "legal"
         else:
-            cur["legal_parts"].append(line_text)
+            cur["legal_parts"].append(line)
 
-    flush()
-    return records
+    def redaction(self) -> None:
+        """Notes a blacked-out line in the name/address/legal column."""
+        cur = self._cur
+        if cur is None or self._stage == "legal":
+            return
+        if not cur["name_parts"]:
+            cur["name_parts"].append(REDACTED)
+        self._stage = "redacted"
+
+    def parse_page(self, page, page_no: int) -> Iterator[TaxRollRecord]:
+        chars = [c for c in page.chars if c["top"] >= HEADER_BOTTOM and c["text"].strip()]
+        if not chars:
+            return
+        edges = column_edges(page)
+        info = COLUMNS.index("info")
+        boxes = [
+            r for r in page.rects
+            if r["fill"] and r["non_stroking_color"] in (0, (0,), (0, 0, 0))
+            and r["width"] > 10 and 5 < r["height"] < 20 and r["top"] >= HEADER_BOTTOM
+            and edges[info] - 2 <= r["x0"] < edges[info + 1]
+        ]
+        # A box shares its baseline with the record's first line when the name is
+        # blacked out, so order it just after any text at the same height.
+        events = _group_lines(chars) + [(r["top"] + 2, None) for r in boxes]
+        for _top, cs in sorted(events, key=lambda e: e[0]):
+            if cs is None:
+                self.redaction()
+            else:
+                yield from self.feed(cs, edges, page_no)
+
+
+def parse_grand_total(text: str) -> dict[str, float | None]:
+    """Parses the closing "Grand Total:" line. A total too wide for its column
+    is printed as asterisks, and is returned as None."""
+    tokens = text.split(":", 1)[1].split()
+    totals: dict[str, float | None] = {}
+    for name, token in zip(NUMERIC_COLUMNS[:-1], tokens):
+        totals[name] = None if "*" in token else _to_float(token)
+    return totals
 
 
 def has_extractable_text(path: Path, sample_pages: int = 6, min_chars: int = 200) -> bool:
@@ -286,23 +303,27 @@ def has_extractable_text(path: Path, sample_pages: int = 6, min_chars: int = 200
     return False
 
 
-def parse_pdf(path: Path, tax_year: int) -> Iterator[TaxRollRecord]:
+def parse_pdf(path: Path, parser: RollParser) -> Iterator[TaxRollRecord]:
+    """Yields every record in the document. Afterwards `parser.grand_total`
+    holds the printed totals, if the document has them."""
     with pdfplumber.open(path) as pdf:
         for i, page in enumerate(pdf.pages):
-            yield from parse_page(page, tax_year, path.name, i + 1)
+            yield from parser.parse_page(page, i + 1)
+            page.close()  # otherwise memory grows with every page
+    yield from parser.flush()
 
 
 if __name__ == "__main__":
     import argparse
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("pdf", type=Path)
-    parser.add_argument("--year", type=int, required=True)
-    parser.add_argument("--limit", type=int, default=5)
-    args = parser.parse_args()
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("pdf", type=Path)
+    cli.add_argument("--year", type=int, required=True)
+    cli.add_argument("--limit", type=int, default=5)
+    args = cli.parse_args()
 
-    for n, rec in enumerate(parse_pdf(args.pdf, args.year)):
+    for n, rec in enumerate(parse_pdf(args.pdf, RollParser(args.year, args.pdf.name))):
         print(rec)
         if n + 1 >= args.limit:
             break

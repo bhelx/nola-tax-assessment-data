@@ -14,34 +14,48 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 from ingest import db, open_data
 from ingest.download_tax_rolls import download_all
-from ingest.parse_tax_roll import has_extractable_text, parse_pdf
+from ingest.parse_tax_roll import RollParser, has_extractable_text, parse_pdf
+from ingest.verify import reconcile
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger(__name__)
 
 
-def load_tax_rolls(conn, raw_dir: Path, years: set[str] | None) -> None:
+def parse_file(path: Path):
+    """Parses one PDF. Runs in a worker process. Returns (records, grand_total),
+    or None if the file is a scan with no text."""
+    if not has_extractable_text(path):
+        return None
+    parser = RollParser(int(path.parent.name), path.name)
+    records = list(parse_pdf(path, parser))
+    return records, parser.grand_total
+
+
+def load_tax_rolls(conn, raw_dir: Path, years: set[str] | None, jobs: int) -> None:
     pdf_paths = sorted(raw_dir.glob("*/*.pdf")) + sorted(raw_dir.glob("*/*.PDF"))
     pdf_paths = [p for p in pdf_paths if "taxroll" in p.name.lower()]
     if years is not None:
         pdf_paths = [p for p in pdf_paths if p.parent.name in years]
-    log.info("parsing %d tax roll PDFs", len(pdf_paths))
-    for i, path in enumerate(pdf_paths):
-        year = int(path.parent.name)
-        if not has_extractable_text(path):
-            log.warning(
-                "[%d/%d] %s has no extractable text (scanned image, pre-digital roll) - skipping",
-                i + 1, len(pdf_paths), path,
-            )
-            continue
-        log.info("[%d/%d] parsing %s", i + 1, len(pdf_paths), path)
-        records = list(parse_pdf(path, year))
-        n = db.insert_properties(conn, records)
-        log.info("  -> %d records", n)
+    log.info("parsing %d tax roll PDFs with %d processes", len(pdf_paths), jobs)
+    with ProcessPoolExecutor(jobs) as pool:
+        for i, (path, result) in enumerate(zip(pdf_paths, pool.map(parse_file, pdf_paths))):
+            prefix = f"[{i + 1}/{len(pdf_paths)}] {path.name}"
+            if result is None:
+                log.warning("%s has no extractable text (scanned image) - skipping", prefix)
+                continue
+            records, grand_total = result
+            n = db.replace_properties(conn, int(path.parent.name), path.name, records)
+            log.info("%s -> %d records", prefix, n)
+            if n != len(records):
+                log.warning("%s: %d duplicate records ignored", prefix, len(records) - n)
+            for problem in reconcile(records, grand_total):
+                log.warning("%s: %s", prefix, problem)
 
 
 def load_parcels(conn) -> None:
@@ -54,6 +68,7 @@ def load_parcels(conn) -> None:
 
 def load_neighborhoods(conn) -> None:
     log.info("fetching neighborhood boundaries from data.nola.gov ...")
+    conn.execute("DELETE FROM neighborhoods")  # committed together with the new rows
     n = open_data.fetch_neighborhoods(lambda nid, name, geojson: db.upsert_neighborhood(conn, nid, name, geojson))
     conn.commit()
     log.info("loaded %d neighborhoods, running spatial join ...", n)
@@ -63,6 +78,7 @@ def load_neighborhoods(conn) -> None:
 
 def load_zoning(conn) -> None:
     log.info("fetching zoning districts from data.nola.gov ...")
+    conn.execute("DELETE FROM zoning_districts")  # committed together with the new rows
     n = open_data.fetch_zoning(lambda zc, zd, geojson: db.upsert_zoning(conn, zc, zd, geojson))
     conn.commit()
     log.info("loaded %d zoning districts, running spatial join ...", n)
@@ -75,6 +91,7 @@ def main():
     parser.add_argument("--db", default="data/db/nola_tax.sqlite")
     parser.add_argument("--raw-dir", default="data/raw/tax_rolls")
     parser.add_argument("--years", nargs="*", help="restrict to these tax-roll years")
+    parser.add_argument("--jobs", type=int, default=os.cpu_count(), help="PDFs to parse in parallel")
     parser.add_argument("--skip-download", action="store_true")
     parser.add_argument("--skip-tax-rolls", action="store_true")
     parser.add_argument("--skip-parcels", action="store_true")
@@ -93,7 +110,7 @@ def main():
     db.init_schema(conn)
 
     if not args.skip_tax_rolls:
-        load_tax_rolls(conn, raw_dir, years)
+        load_tax_rolls(conn, raw_dir, years, args.jobs)
     if not args.skip_parcels:
         load_parcels(conn)
     if not args.skip_neighborhoods:
