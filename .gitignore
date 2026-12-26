@@ -4,10 +4,11 @@ __pycache__/
 *.pyc
 
 # generated data - large, and reproducible via `python -m ingest.pipeline`
-# the compressed db (data/db/nola_tax.sqlite.xz) IS committed - see README
+# databases are published as GitHub release assets, never committed
 data/raw/
 data/db/*.sqlite
 data/db/*.sqlite3
+data/db/*.xz
 *.part
 
 # logs
@@ -17,3 +18,4 @@ logs/
 .DS_Store
 .vscode/
 .idea/
+data/db/*.duckdb
