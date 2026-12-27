@@ -15,7 +15,7 @@ to 2026 and coding agents have gotten quite good at this kind of thing. So this 
 pulls all the PDFs and parses them into a sqlite file. This sqlite file has a geometries and lat lngs
 as well so you can do analysis on it.
 
-The data goes from 2020 to 2026 (the PDFs before 2020 is appears to just be images...). Also note that this
+The data goes from 2020 to 2025 (the PDFs before 2020 appear to just be images...). Also note that this
 has less data. We only have the properties and the tax assessment values. We don't have the sale data, etc,
 like we do with the scraper. Maybe more can be amended here from some other data source.
 
@@ -50,22 +50,53 @@ ORDER BY pct_change DESC;
 
 Highlights:
 
-- Biggest increases: Fischer Dev (+15.0%), St. Thomas Dev (+11.8%), Freret (+11.3%), Desire Area (+8.7%), Viavant-Venetian Isles (+7.0%)
-- Biggest decreases: Central Business District (−8.9%), Iberville (−7.1%), Gert Town (−6.8%), West Lake Forest (−5.9%), Gentilly Woods (−4.2%)
-- Most neighborhoods cluster within ±3%
+- Biggest increases: B. W. Cooper (+17.3%), St. Thomas Dev (+14.9%), Freret (+10.6%), Viavant-Venetian Isles (+3.9%), Hollygrove (+3.7%)
+- Biggest decreases: Central Business District (−6.6%), West Lake Forest (−4.6%), Uptown (−2.3%), French Quarter (−2.3%), West Riverside (−2.2%)
+- 65 of 72 neighborhoods are within ±3%
 
 ## Using the data
 
-The data is compressed and stored at `data/db/nola_tax.sqlite.xz` (xz gets it
-under GitHub's 100MB file limit; gzip doesn't). Uncompress it with
-`xz -d data/db/nola_tax.sqlite.xz` and use sqlite3 to query it. If you're
-not super familiar with sql, or sqlite, i'd recommend just using a coding agent like claude or chatgpt and just ask it questions.
-It will write good sql for you.
+We recommend [DuckDB](https://duckdb.org/). On this database the query above took 0.2s
+in DuckDB and 26s in SQLite.
 
+```sh
+pip install -r requirements.txt
+python scripts/build_duckdb.py   # writes data/db/nola_tax.duckdb
+```
+
+The script downloads the data (about 50MB) and copies it, geometries included, into a DuckDB file.
+The first run downloads DuckDB's `sqlite` and `spatial` extensions. Then query it from
+Python, or with the [`duckdb` CLI](https://duckdb.org/docs/installation/):
+
+```sh
+duckdb -readonly data/db/nola_tax.duckdb
+```
+
+The source of truth is SQLite. It isn't kept in git: each version is published on the
+[releases page](https://github.com/bhelx/nola-tax-assessment-data/releases) as
+`nola_tax.sqlite.xz`. The script leaves an unpacked copy at `data/db/nola_tax.sqlite` if you'd
+rather use sqlite3.
+
+If you're not super familiar with SQL, i'd recommend just using a coding agent like claude or chatgpt and just ask it questions.
+It will write good sql for you. [AGENTS.md](AGENTS.md) tells agents how the data is laid out and what to watch out for.
+
+
+## Short-term rentals
+
+`str_permits` holds the city's short-term rental permit applications
+([data.nola.gov `en36-xvxg`](https://data.nola.gov/d/en36-xvxg)), and `str_parcels` summarises them by parcel.
+The two sources share no ID, so permits are matched to parcels by address and map point; see `match_method`
+and the caveats in [AGENTS.md](AGENTS.md).
 
 ## Note on quality
 
-I have not fully confirmed the quality here. I'm using this data for a separate project and I'll try to push updates here as I find problems.
-There are likely a few problems because parsing PDFs isn't always perfect. I did ask the agent to iterate and spot check, and it seemed to find
-and fix a lot of problems so I think it's usable at the moment. But not reliable to make conclusions yet.
+Every one of the 54 tax rolls (2020-2025) is checked against the Grand Total printed on its last
+page, and all match. That is a strong check on amounts, with limits:
 
+- Some 2020 totals are printed as `********` because they're too wide, so not every column of
+  every 2020 roll can be verified.
+- Totals say nothing about names, addresses or legal descriptions. A few dozen records have an
+  address left inside `owner_name` because the source formats it unusually.
+- The city's 2020 39th District roll lists every bill twice. The second copy is removed.
+- Some names and addresses are blacked out by the city and appear as `[REDACTED]`.
+- About 2-3% of tax bills don't match a parcel in the city's parcel dataset.
