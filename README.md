@@ -81,6 +81,13 @@ If you're not super familiar with SQL, i'd recommend just using a coding agent l
 It will write good sql for you. [AGENTS.md](AGENTS.md) tells agents how the data is laid out and what to watch out for.
 
 
+## Short-term rentals
+
+`str_permits` holds the city's short-term rental permit applications
+([data.nola.gov `en36-xvxg`](https://data.nola.gov/d/en36-xvxg)), and `str_parcels` summarises them by parcel.
+The two sources share no ID, so permits are matched to parcels by address and map point; see `match_method`
+and the caveats in [AGENTS.md](AGENTS.md).
+
 ## Note on quality
 
 Every one of the 54 tax rolls (2020-2025) is checked against the Grand Total printed on its last

@@ -23,8 +23,8 @@ SRC = DB_DIR / "nola_tax.sqlite"
 DST = DB_DIR / "nola_tax.duckdb"
 ARCHIVE = DB_DIR / "nola_tax.sqlite.xz"
 
-RELEASE_TAG = "data-2026-12-26"
-RELEASE_SHA256 = "134f2324916ae8d8866e2a157e62d12a446d0e2e4caa90e3092ec2c6308e54a2"
+RELEASE_TAG = "data-2026-12-27"
+RELEASE_SHA256 = "d35961b1e86896b0b2875683a976abf8822aa004da476c4d9814285334e30f93"
 RELEASE_URL = (
     "https://github.com/bhelx/nola-tax-assessment-data/releases/download/"
     f"{RELEASE_TAG}/nola_tax.sqlite.xz"

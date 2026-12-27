@@ -13,7 +13,8 @@ Neither needs SpatiaLite to write. Parcel polygons are read with DuckDB's
 spatial extension.
 
 The city's dataset also has operator phone numbers and email addresses. They
-are deliberately not stored.
+are deliberately not stored, and are removed from the name fields where an
+applicant typed them there.
 """
 from __future__ import annotations
 
@@ -56,6 +57,22 @@ COLUMNS = (
     "operator_permit_number", "address", "link", "lat", "lng", "is_active",
     "parcel_id", "match_method", "fetched_on",
 )
+
+
+# Applicants sometimes type contact details into the name or permit number fields.
+EMAIL = re.compile(r"[\w.+-]+\s*@\s*[\w-]+(\.[\w-]+)*")
+PHONE = re.compile(r"(\+?1[-. ]?)?(\(\d{3}\)|(?<!\d)\d{3})[-. ]*\d{3}[-. ]*\d{4}(?!\d)")
+
+
+def scrub(text: str | None) -> str | None:
+    """Removes email addresses and phone numbers. None if nothing else is left."""
+    if text is None:
+        return None
+    cleaned = PHONE.sub("", EMAIL.sub("", text))
+    if cleaned == text:
+        return text
+    cleaned = " ".join(cleaned.split()).strip(" ,;:/|-()")
+    return cleaned or None
 
 
 def parse_address(address: str):
@@ -127,6 +144,8 @@ def fetch(session: requests.Session | None = None) -> list[dict]:
             is_active=int(r.get("current_status") == "Issued" and r.get("expired") == "No"),
             fetched_on=today,
         )
+        for c in ("license_holder_name", "operator_name", "operator_permit_number", "address"):
+            row[c] = scrub(row[c])
         rows.append(row)
     return rows
 

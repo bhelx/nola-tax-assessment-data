@@ -1,6 +1,6 @@
 import sqlite3
 
-from ingest.str_permits import COLUMNS, load, match, parse_address
+from ingest.str_permits import COLUMNS, load, match, parse_address, scrub
 
 
 def test_parse_address():
@@ -33,3 +33,12 @@ def test_str_parcels_column_types():
     load(conn, [row], {})
     assert conn.execute(
         "SELECT typeof(active_permits), has_active_str FROM str_parcels").fetchone() == ("integer", 1)
+
+
+def test_scrub_contact_details():
+    assert scrub("Jane Doe jane.doe@example.com") == "Jane Doe"
+    assert scrub("504-555-0100") is None
+    assert scrub("(504) 555.0100") is None
+    assert scrub("Jane Doe 5045550100") == "Jane Doe"
+    assert scrub("23-OSTR-19687") == "23-OSTR-19687"
+    assert scrub("1808 Hastings Pl A") == "1808 Hastings Pl A"
